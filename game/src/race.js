@@ -1,28 +1,33 @@
 // Race direction: grid, countdown lights, sector gates that stop
-// shortcutting, lap timing, live standings from gated progress, the
-// finish sequence and the podium order. Pure simulation: no DOM, no
-// wall clock, fixed-step only, so Node tests replay whole races.
+// shortcutting, lap timing, slipstream wakes, the early-brake chain
+// that rewards braking at the boards, live standings from gated
+// progress, cup points across the three circuits, the finish
+// sequence and the podium order. Pure simulation: no DOM, no wall
+// clock, fixed-step only, so Node tests replay whole races.
 
-import { DT, LAPS, GATE_COUNT, HALF_WIDTH, PLAYER_PAINTS, RIVALS } from './config.js';
+import { DT, LAPS, GATE_COUNT, HALF_WIDTH, PLAYER_PAINTS, RIVALS, CAR_CLASSES, CUP_POINTS, PHYSICS, classById } from './config.js';
 import { mulberry32, clamp, wrap01 } from './random.js';
-import { buildTrack, gridPose } from './track.js';
-import { createCar, stepCar, collideCars } from './car.js';
+import { buildTrack, gridPose, nextCornerAhead } from './track.js';
+import { createCar, stepCar, collideCars, forwardSpeed } from './car.js';
 import { aiInput } from './ai.js';
 
 const COUNTDOWN_TIME = 3.4;
-const PLAYER_SLOT = 2;
+const PLAYER_SLOT = 3;
 
-export function createRace(seed, playerPaintIndex) {
-  const track = buildTrack();
+export function createRace(seed, playerPaintIndex, circuitIndex, classIndex, cupPoints) {
+  const track = buildTrack(circuitIndex || 0);
   const rng = mulberry32(seed);
   const paintIdx = clamp(playerPaintIndex || 0, 0, PLAYER_PAINTS.length - 1);
+  const clsIdx = clamp(classIndex || 0, 0, CAR_CLASSES.length - 1);
+  const playerClass = CAR_CLASSES[clsIdx];
   const cars = [];
-  const player = createCar(0, 'YOU', PLAYER_PAINTS[paintIdx], 'gt', true, gridPose(track, PLAYER_SLOT), 1);
+  const player = createCar(0, 'YOU', PLAYER_PAINTS[paintIdx], playerClass.shape, true, gridPose(track, PLAYER_SLOT), 1, playerClass);
   cars.push(player);
   let slot = 0;
   RIVALS.forEach((rival, i) => {
     if (slot === PLAYER_SLOT) slot++;
-    const car = createCar(i + 1, rival.name, rival.paint, rival.shape, false, gridPose(track, slot), rival.skill);
+    const cls = classById(rival.classId);
+    const car = createCar(i + 1, rival.name, rival.paint, cls.shape, false, gridPose(track, slot), rival.skill, cls);
     car.aggression = rival.aggression;
     car.aiOffset = (rng() * 2 - 1) * 10;
     car.aiPhase = rng() * Math.PI * 2;
@@ -37,6 +42,7 @@ export function createRace(seed, playerPaintIndex) {
   const state = {
     seed,
     track,
+    circuitIndex: clamp(circuitIndex || 0, 0, 2),
     cars,
     player,
     phase: 'countdown',
@@ -46,12 +52,20 @@ export function createRace(seed, playerPaintIndex) {
     events: [],
     message: '',
     messageUntil: 0,
+    popup: '',
+    popupUntil: 0,
     results: null,
     autopilot: false,
     playerPaintIndex: paintIdx,
+    playerClassIndex: clsIdx,
+    cupPoints: cupPoints || {},
+    lastPlayerPosition: PLAYER_SLOT + 1,
+    lastOvertakeAt: -10,
+    lastDraftPopupAt: -10,
     fxRng: mulberry32((seed ^ 0x9e3779b9) >>> 0),
   };
   updateStandings(state);
+  state.lastPlayerPosition = state.player.position;
   return state;
 }
 
@@ -105,9 +119,87 @@ function updateProgress(state, car) {
   car.score = car.lapsDone * GATE_COUNT + car.gatesThisLap + frac;
 }
 
+// Slipstream: tuck in behind a rival and the wake builds charge;
+// the charge raises top speed and acceleration until the pass is
+// made or the wake is lost.
+function updateSlipstream(state, dt) {
+  for (const car of state.cars) {
+    const fx = Math.cos(car.heading);
+    const fy = Math.sin(car.heading);
+    let target = -1;
+    let bestAhead = Infinity;
+    for (const other of state.cars) {
+      if (other === car) continue;
+      const dx = other.x - car.x;
+      const dy = other.y - car.y;
+      const ahead = dx * fx + dy * fy;
+      const side = dx * -fy + dy * fx;
+      if (ahead > 15 && ahead < 78 && Math.abs(side) < 14 && ahead < bestAhead) {
+        target = other.id;
+        bestAhead = ahead;
+      }
+    }
+    car.draftTarget = target;
+    const speed = forwardSpeed(car);
+    if (target >= 0 && speed > 110 && !car.offTrack) {
+      car.draftCharge = clamp(car.draftCharge + PHYSICS.draftBuildRate * dt, 0, 1);
+      car.boost = clamp(car.boost + 4.5 * dt, 0, 100);
+    } else {
+      car.draftCharge = clamp(car.draftCharge - PHYSICS.draftDecayRate * dt, 0, 1);
+    }
+    if (car.isPlayer && car.draftCharge > 0.62 && state.time - state.lastDraftPopupAt > 4) {
+      state.lastDraftPopupAt = state.time;
+      popup(state, 'SLIPSTREAM!');
+    }
+  }
+}
+
+// Early-brake chain: brake inside a heavy corner's board zone and
+// clear the apex clean to grow the chain and bank boost. A scrape
+// or a trip off track breaks the chain.
+function updateBrakeChain(state, car, input, events) {
+  const track = state.track;
+  const speed = forwardSpeed(car);
+  // Reward first: an armed corner whose apex the car has just
+  // crossed (distance to that apex wrapped to nearly a full lap).
+  if (car.brakeArmed >= 0) {
+    const armed = track.corners.find((c) => c.idx === car.brakeArmed);
+    if (!armed) {
+      car.brakeArmed = -1;
+    } else {
+      const toApex = wrap01(armed.sNorm - car.sNorm) * track.length;
+      const scraped = events.some((e) => e === 'scrape');
+      if (scraped || car.offTrack) {
+        car.brakeArmed = -1;
+        car.chain = 0;
+      } else if (toApex > track.length - 45) {
+        car.brakeArmed = -1;
+        car.chain = Math.min(5, car.chain + 1);
+        car.chainTimer = 6;
+        car.boost = clamp(car.boost + 9 + car.chain * 3, 0, 100);
+        if (car.isPlayer) popup(state, `EARLY BRAKE · CHAIN x${car.chain}`);
+        return;
+      } else {
+        return;
+      }
+    }
+  }
+  const ahead = nextCornerAhead(track, car.sNorm);
+  if (!ahead || !ahead.corner.heavy) return;
+  const { corner, dist } = ahead;
+  if (dist < corner.brakeDist && dist > 6 && input && input.brake > 0.3 && speed > corner.apexSpeed + 25) {
+    car.brakeArmed = corner.idx;
+  }
+}
+
 function announce(state, text) {
   state.message = text;
   state.messageUntil = state.time + 2.2;
+}
+
+function popup(state, text) {
+  state.popup = text;
+  state.popupUntil = state.time + 1.7;
 }
 
 export function standings(state) {
@@ -121,53 +213,85 @@ export function standings(state) {
 
 function updateStandings(state) {
   standings(state).forEach((car, i) => { car.position = i + 1; });
+  const pos = state.player.position;
+  if (state.phase === 'racing' && pos < state.lastPlayerPosition && state.time - state.lastOvertakeAt > 2.5 && state.time > 3) {
+    state.lastOvertakeAt = state.time;
+    popup(state, `OVERTAKE! P${pos}`);
+  }
+  state.lastPlayerPosition = pos;
 }
 
 export function gapTo(state, car, other) {
-  // Signed gap in seconds, estimated from gated progress at current pace.
+  // Signed gap in seconds, estimated from gated progress at pace.
   const meters = (other.score - car.score) / GATE_COUNT * state.track.length;
-  const pace = 190;
+  const pace = 195;
   return meters / pace;
 }
 
 function buildResults(state) {
   const order = standings(state);
-  return order.map((car, i) => ({
-    position: i + 1,
+  return order.map((car, i) => {
+    const racePoints = CUP_POINTS[i] || 0;
+    const cupTotal = (state.cupPoints[car.id] || 0) + racePoints;
+    return {
+      position: i + 1,
+      id: car.id,
+      name: car.name,
+      isPlayer: car.isPlayer,
+      paint: car.paint,
+      carClass: car.carClass,
+      finishTime: car.finished ? car.finishTime : Infinity,
+      bestLap: car.bestLap,
+      gap: car.finished ? car.finishTime - order[0].finishTime : Infinity,
+      racePoints,
+      cupTotal,
+    };
+  });
+}
+
+export function cupStandings(state) {
+  const totals = state.cars.map((car) => ({
     id: car.id,
     name: car.name,
     isPlayer: car.isPlayer,
     paint: car.paint,
-    finishTime: car.finished ? car.finishTime : Infinity,
-    bestLap: car.bestLap,
-    gap: car.finished ? car.finishTime - order[0].finishTime : Infinity,
+    points: state.cupPoints[car.id] || 0,
   }));
+  return totals.sort((a, b) => b.points - a.points);
 }
 
 function finishRace(state) {
-  // Let the field run home under autopilot so the podium carries real
-  // times for all six cars, then freeze the order.
+  // Let the field run home under autopilot so the podium carries
+  // real times for all eight cars, then freeze the order and bank
+  // the cup points.
   let guard = 0;
-  while (state.cars.some((c) => !c.finished) && guard < 9000) {
+  while (state.cars.some((c) => !c.finished) && guard < 12000) {
     stepSimulation(state, null, true);
     guard++;
   }
   state.results = buildResults(state);
+  for (const r of state.results) state.cupPoints[r.id] = r.cupTotal;
   state.phase = 'podium';
   state.events.push('podium');
 }
 
 function stepSimulation(state, playerInput, forceAutopilot) {
   const playerScore = state.player.score;
+  updateSlipstream(state, DT);
   for (const car of state.cars) {
     let input;
     if (car.isPlayer && !state.autopilot && !forceAutopilot) {
-      input = playerInput || { throttle: 0, brake: 0, steer: 0, drift: false, nitro: false };
+      input = playerInput || { throttle: 0, brake: 0, steer: 0, drift: false, boost: false };
     } else {
       const gap = (playerScore - car.score) / GATE_COUNT * state.track.length;
       input = aiInput(car, state.track, state.cars, gap, car.isPlayer);
     }
     const evs = stepCar(car, input, state.track, DT);
+    updateBrakeChain(state, car, input, evs);
+    if (car.chainTimer > 0) {
+      car.chainTimer -= DT;
+      if (car.chainTimer <= 0) car.chain = 0;
+    }
     for (const ev of evs) state.events.push({ type: ev, id: car.id, x: car.x, y: car.y });
     car.aiPhase += DT * 0.35;
   }
@@ -178,8 +302,8 @@ function stepSimulation(state, playerInput, forceAutopilot) {
   state.step++;
 }
 
-// One fixed step of the whole race. playerInput is the human driver's
-// input for this step (ignored while autopilot drives).
+// One fixed step of the whole race. playerInput is the human
+// driver's input for this step (ignored while autopilot drives).
 export function stepRace(state, playerInput) {
   state.events = [];
   if (state.phase === 'countdown') {
@@ -221,12 +345,13 @@ export function formatLap(seconds) {
 
 // Compact fingerprint of the simulation state for determinism tests.
 export function stateHash(state) {
-  const parts = [state.step, state.phase];
+  const parts = [state.step, state.phase, state.circuitIndex];
   for (const car of state.cars) {
     parts.push(
       car.x.toFixed(3), car.y.toFixed(3), car.heading.toFixed(4),
       car.vx.toFixed(3), car.vy.toFixed(3), car.score.toFixed(4),
       car.lapsDone, car.finished ? car.finishTime.toFixed(3) : '-',
+      car.draftCharge.toFixed(3), car.chain,
     );
   }
   return parts.join('|');

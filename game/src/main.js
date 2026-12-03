@@ -1,15 +1,18 @@
 // Boot and game loop: canvas setup, fixed-step simulation at 60 Hz
-// decoupled from frame rate, screen flow (title, race, podium, pause),
-// audio wiring, screenshot staging, and the window.SunsetGP test API.
+// decoupled from frame rate, screen flow (title with circuit, class
+// and paint choice; race with top-down or chase camera; podium with
+// cup points; pause), audio wiring, screenshot staging, and the
+// window.SunsetGP test API.
 
-import { VIEW, DT, PLAYER_PAINTS } from './config.js';
-import { seedFromSearch, clamp } from './random.js';
+import { VIEW, DT, PLAYER_PAINTS, CAR_CLASSES, CIRCUITS } from './config.js';
+import { seedFromSearch, clamp, paramFromSearch } from './random.js';
 import { createRace, stepRace, stateHash } from './race.js';
 import { createInput, insideButton } from './input.js';
 import { createAudio } from './audio.js';
 import { createRenderer, computeCamera } from './render.js';
-import { drawHud, drawTitle, drawPause, drawPodium, START_BUTTON, AGAIN_BUTTON, SWATCHES } from './hud.js';
-import { installShots } from './shots.js';
+import { drawChaseCam } from './chase.js';
+import { drawHud, drawTitle, drawPause, drawPodium, START_BUTTON, AGAIN_BUTTON, NEXT_BUTTON, SWATCHES, CIRCUIT_CARDS, CLASS_CARDS } from './hud.js';
+import { installShots, shotCircuitIndex } from './shots.js';
 import { forwardSpeed } from './car.js';
 
 const canvas = document.getElementById('game');
@@ -25,28 +28,55 @@ function fitCanvas() {
 window.addEventListener('resize', fitCanvas);
 fitCanvas();
 
-const baseSeed = seedFromSearch(window.location.search);
+const search = window.location.search;
+const baseSeed = seedFromSearch(search);
 const input = createInput(canvas, VIEW);
 const audio = createAudio();
+const selection = {
+  paintIndex: 0,
+  circuitIndex: shotCircuitIndex(search),
+  classIndex: clamp(Number(paramFromSearch(search, 'class') || 0), 0, CAR_CLASSES.length - 1),
+};
 let raceNumber = 0;
-let paintIndex = 0;
-let state = createRace(baseSeed, paintIndex);
-const renderer = createRenderer(state.track, baseSeed);
+let cupPoints = {};
+let camMode = paramFromSearch(search, 'cam') === 'chase' ? 'chase' : 'top';
+let state = createRace(baseSeed, selection.paintIndex, selection.circuitIndex, selection.classIndex, cupPoints);
+let renderer = createRenderer(state.track, baseSeed);
 let mode = 'title';
 let paused = false;
 
-const shot = installShots(state, window.location.search, (s, dt) => renderer.stepFx(s, dt));
-if (shot) mode = shot.mode === 'podium' ? 'podium' : 'race';
+const shot = installShots(state, search, (s, dt) => renderer.stepFx(s, dt));
+if (shot) {
+  if (shot.state) {
+    state = shot.state;
+    renderer = createRenderer(state.track, baseSeed);
+    // Replay the final race's effects are already staged; redraw
+    // skid marks by stepping effects once over the frozen field.
+    renderer.stepFx(state, DT);
+  }
+  camMode = shot.camMode || camMode;
+  mode = shot.mode === 'podium' ? 'podium' : 'race';
+}
 
 window.addEventListener('keydown', () => audio.unlock(), { once: true });
 canvas.addEventListener('mousedown', () => audio.unlock(), { once: true });
 
-function startRace() {
+function startRace(nextCircuit) {
   raceNumber++;
-  state = createRace((baseSeed + (raceNumber - 1) * 7919) >>> 0, paintIndex);
+  if (nextCircuit) {
+    selection.circuitIndex = (selection.circuitIndex + 1) % CIRCUITS.length;
+    if (selection.circuitIndex === 0) cupPoints = {};
+  }
+  state = createRace((baseSeed + (raceNumber - 1) * 7919) >>> 0, selection.paintIndex, selection.circuitIndex, selection.classIndex, cupPoints);
+  renderer = createRenderer(state.track, baseSeed);
   mode = 'race';
   paused = false;
   audio.unlock();
+}
+
+function refreshTitleState() {
+  state = createRace(baseSeed, selection.paintIndex, selection.circuitIndex, selection.classIndex, cupPoints);
+  renderer = createRenderer(state.track, baseSeed);
 }
 
 function drainAudio() {
@@ -65,22 +95,37 @@ function drainAudio() {
 
 function handleUi() {
   if (input.consumePress('m')) audio.toggleMute();
+  if (input.consumePress('c') && mode === 'race') camMode = camMode === 'top' ? 'chase' : 'top';
   const click = input.consumeClick();
   if (mode === 'title') {
-    if (input.consumeAnyPress(['arrowleft', 'a'])) paintIndex = (paintIndex + PLAYER_PAINTS.length - 1) % PLAYER_PAINTS.length;
-    if (input.consumeAnyPress(['arrowright', 'd'])) paintIndex = (paintIndex + 1) % PLAYER_PAINTS.length;
+    let changed = false;
+    if (input.consumeAnyPress(['arrowleft', 'a'])) { selection.paintIndex = (selection.paintIndex + PLAYER_PAINTS.length - 1) % PLAYER_PAINTS.length; changed = true; }
+    if (input.consumeAnyPress(['arrowright', 'd'])) { selection.paintIndex = (selection.paintIndex + 1) % PLAYER_PAINTS.length; changed = true; }
+    if (input.consumePress('arrowup')) { selection.classIndex = (selection.classIndex + CAR_CLASSES.length - 1) % CAR_CLASSES.length; changed = true; }
+    if (input.consumePress('arrowdown')) { selection.classIndex = (selection.classIndex + 1) % CAR_CLASSES.length; changed = true; }
+    for (let i = 0; i < CIRCUITS.length; i++) {
+      if (input.consumePress(String(i + 1))) { selection.circuitIndex = i; changed = true; }
+    }
     if (click) {
       const sw = SWATCHES.findIndex((s) => insideButton(click, s));
-      if (sw >= 0) paintIndex = sw;
-      else if (insideButton(click, START_BUTTON)) startRace();
+      const cc = CIRCUIT_CARDS.findIndex((s) => insideButton(click, s));
+      const cl = CLASS_CARDS.findIndex((s) => insideButton(click, s));
+      if (sw >= 0) { selection.paintIndex = sw; changed = true; }
+      else if (cc >= 0) { selection.circuitIndex = cc; changed = true; }
+      else if (cl >= 0) { selection.classIndex = cl; changed = true; }
+      else if (insideButton(click, START_BUTTON)) startRace(false);
     }
-    if (input.consumeAnyPress(['enter', ' '])) startRace();
+    if (changed && mode === 'title') refreshTitleState();
+    if (input.consumeAnyPress(['enter', ' '])) startRace(false);
   } else if (mode === 'race') {
     if (input.consumeAnyPress(['p', 'escape'])) paused = !paused;
-    if (input.consumePress('r')) startRace();
+    if (input.consumePress('r')) startRace(false);
   } else if (mode === 'podium') {
-    if (input.consumeAnyPress(['enter', 'r', ' '])) startRace();
-    if (click && insideButton(click, AGAIN_BUTTON)) startRace();
+    cupPoints = state.cupPoints;
+    if (input.consumeAnyPress(['enter', ' '])) startRace(true);
+    else if (input.consumePress('r')) startRace(false);
+    if (click && insideButton(click, AGAIN_BUTTON)) startRace(false);
+    else if (click && insideButton(click, NEXT_BUTTON)) startRace(true);
   }
 }
 
@@ -93,18 +138,28 @@ function stepSimulation(steps) {
   }
 }
 
+function drawWorld() {
+  if (camMode === 'chase' && mode === 'race') {
+    drawChaseCam(ctx, state);
+  } else if (shot && shot.camera) {
+    renderer.draw(ctx, state, shot.camera);
+  } else {
+    renderer.draw(ctx, state, computeCamera(state, mode === 'race' ? 'racing' : 'title'));
+  }
+}
+
 function draw() {
   if (shot) {
-    renderer.draw(ctx, state, shot.camera);
+    drawWorld();
     if (mode === 'podium') drawPodium(ctx, state, input.mouse);
     else drawHud(ctx, state);
     return;
   }
   if (mode === 'title') {
     renderer.draw(ctx, state, computeCamera(state, 'title'));
-    drawTitle(ctx, state, paintIndex, input.mouse);
+    drawTitle(ctx, state, selection, input.mouse);
   } else if (mode === 'race') {
-    renderer.draw(ctx, state, computeCamera(state, 'racing'));
+    drawWorld();
     drawHud(ctx, state);
     if (paused) drawPause(ctx);
   } else {
@@ -130,7 +185,7 @@ function frame(stamp) {
         stepSimulation(steps);
       }
       const ratio = clamp(Math.abs(forwardSpeed(state.player)) / 340, 0, 1);
-      audio.setEngine(ratio, input.driveInput().throttle, state.player.nitroOn);
+      audio.setEngine(ratio, input.driveInput().throttle, state.player.boostOn);
     } else if (mode !== 'race') {
       audio.stopEngine();
     }
@@ -144,8 +199,12 @@ window.SunsetGP = {
   get state() { return state; },
   get mode() { return mode; },
   get paused() { return paused; },
-  start() { startRace(); },
-  setPaint(index) { paintIndex = clamp(index | 0, 0, PLAYER_PAINTS.length - 1); },
+  get camMode() { return camMode; },
+  start() { startRace(false); },
+  setPaint(index) { selection.paintIndex = clamp(index | 0, 0, PLAYER_PAINTS.length - 1); },
+  setCircuit(index) { selection.circuitIndex = clamp(index | 0, 0, CIRCUITS.length - 1); refreshTitleState(); },
+  setClass(index) { selection.classIndex = clamp(index | 0, 0, CAR_CLASSES.length - 1); },
+  setCamera(next) { camMode = next === 'chase' ? 'chase' : 'top'; },
   setAutopilot(value) { state.autopilot = Boolean(value); },
   step(count, drive) {
     const n = Math.max(0, count | 0);

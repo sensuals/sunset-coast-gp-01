@@ -83,7 +83,7 @@ export function createInput(canvas, view) {
       brake: down ? 1 : 0,
       steer,
       drift: held.has(' '),
-      nitro: held.has('shift'),
+      boost: held.has('shift'),
     };
   }
 

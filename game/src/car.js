@@ -1,30 +1,42 @@
-// Arcade car physics: velocity is split into forward and lateral parts
-// in the car's own frame. Steering rotates the heading in proportion to
-// speed, grip bleeds off lateral velocity (drift lowers grip so the car
-// slides), nitro raises the power ceiling, and running wide onto grass
-// or sand caps speed hard. Track edges push the car back with a scrape.
+// Arcade car physics with three classes. Velocity is split into
+// forward and lateral parts in the car's own frame. Steering rotates
+// the heading in proportion to speed, grip bleeds off lateral
+// velocity (drift lowers grip so the car slides and charges boost),
+// the slipstream raises the power ceiling behind a rival, and
+// running wide onto grass or sand caps speed hard. Track edges push
+// the car back with a scrape.
 
-import { PHYSICS, HALF_WIDTH, KERB_WIDTH, BARRIER_DIST, BRIDGE_RANGE } from './config.js';
+import { PHYSICS, HALF_WIDTH, KERB_WIDTH, BARRIER_DIST } from './config.js';
 import { clamp } from './random.js';
 import { nearestOnTrack } from './track.js';
 
-export function createCar(id, name, paint, shape, isPlayer, pose, skill) {
+export function createCar(id, name, paint, shape, isPlayer, pose, skill, classDef) {
+  const cls = classDef || { id: 'gt', name: 'BAYU GT', topMul: 1, accelMul: 1, gripMul: 1 };
   return {
     id,
     name,
     paint,
     shape,
+    carClass: cls,
     isPlayer,
     skill: skill || 1,
+    aggression: 0.5,
     x: pose.x,
     y: pose.y,
     heading: pose.heading,
     vx: 0,
     vy: 0,
     steerVis: 0,
-    nitro: 55,
-    nitroOn: false,
+    braking: false,
+    boost: 45,
+    boostOn: false,
     drifting: false,
+    driftTime: 0,
+    draftCharge: 0,
+    draftTarget: -1,
+    chain: 0,
+    chainTimer: 0,
+    brakeArmed: -1,
     offTrack: false,
     scrape: 0,
     // race progress, maintained by race.js
@@ -58,8 +70,18 @@ export function speedKmh(car) {
   return Math.abs(forwardSpeed(car)) * 0.92;
 }
 
-function onBridge(sNorm) {
-  return sNorm >= BRIDGE_RANGE[0] && sNorm <= BRIDGE_RANGE[1];
+// Six-speed gearbox read from road speed, for the HUD dial.
+export function gearOf(car) {
+  const kmh = speedKmh(car);
+  if (kmh < 4) return 'N';
+  const bounds = [62, 108, 152, 198, 248, 300];
+  for (let g = 0; g < bounds.length; g++) if (kmh < bounds[g]) return `G${g + 1}`;
+  return 'G6';
+}
+
+function onBridge(track, sNorm) {
+  const range = track.circuit && track.circuit.bridge;
+  return Boolean(range) && sNorm >= range[0] && sNorm <= range[1];
 }
 
 // Advance one car by dt under the given driver input. Returns event
@@ -91,19 +113,28 @@ export function stepCar(car, input, track, dt) {
   car.heading += steer * PHYSICS.steerRate * driftBoost * speedFactor * Math.sign(vf || 1) * dt;
   car.drifting = Boolean(input.drift) && Math.abs(vf) > 55 && Math.abs(steer) > 0.25;
   if (car.drifting) {
-    car.nitro = clamp(car.nitro + PHYSICS.driftNitroGain * dt, 0, 100);
+    car.driftTime += dt;
+    // A held drift charges boost faster the longer it is held.
+    car.boost = clamp(car.boost + PHYSICS.driftBoostGain * (1 + Math.min(1.2, car.driftTime * 0.5)) * dt, 0, 100);
     events.push('drift');
+  } else {
+    car.driftTime = 0;
   }
 
-  // Longitudinal forces with a soft power ceiling at top speed.
-  car.nitroOn = Boolean(input.nitro) && car.nitro > 1 && vf > 12;
-  if (car.nitroOn) car.nitro = clamp(car.nitro - PHYSICS.nitroDrain * dt, 0, 100);
-  else car.nitro = clamp(car.nitro + PHYSICS.nitroRefill * dt, 0, 100);
+  // Longitudinal forces with a soft power ceiling at top speed. The
+  // ceiling moves with class, boost and slipstream.
+  car.boostOn = Boolean(input.boost) && car.boost > 1 && vf > 12;
+  if (car.boostOn) car.boost = clamp(car.boost - PHYSICS.boostDrain * dt, 0, 100);
+  else car.boost = clamp(car.boost + PHYSICS.boostRefill * dt, 0, 100);
+  const classTop = (car.boostOn ? PHYSICS.boostTopSpeed : PHYSICS.topSpeed) * car.carClass.topMul;
+  const draftTop = classTop * (1 + PHYSICS.draftTopBonus * car.draftCharge);
   const top = car.offTrack
     ? PHYSICS.offTrackTopSpeed
-    : (car.nitroOn ? PHYSICS.nitroTopSpeed : PHYSICS.topSpeed) * (car.isPlayer ? 1 : car.skill);
+    : draftTop * (car.isPlayer ? 1 : car.skill);
   if (input.throttle > 0) {
-    const power = car.nitroOn ? PHYSICS.nitroAccel : PHYSICS.engineAccel;
+    const power = (car.boostOn ? PHYSICS.boostAccel : PHYSICS.engineAccel)
+      * car.carClass.accelMul
+      * (1 + PHYSICS.draftAccelBonus * car.draftCharge);
     const headroom = clamp(1 - vf / top, 0, 1);
     vf += input.throttle * power * (0.25 + 0.75 * headroom) * dt;
   }
@@ -116,8 +147,8 @@ export function stepCar(car, input, track, dt) {
   if (input.drift) vf *= Math.exp(-0.55 * dt);
   if (car.offTrack && vf > PHYSICS.offTrackTopSpeed) vf -= (vf - PHYSICS.offTrackTopSpeed) * Math.min(1, dt * 3.2);
 
-  // Lateral grip: the heart of the drift model.
-  const grip = car.drifting ? PHYSICS.driftGrip : car.offTrack ? PHYSICS.offTrackGrip : PHYSICS.grip;
+  // Lateral grip: the heart of the drift model, scaled by class.
+  const grip = car.drifting ? PHYSICS.driftGrip : car.offTrack ? PHYSICS.offTrackGrip : PHYSICS.grip * car.carClass.gripMul;
   vr *= Math.exp(-grip * dt);
 
   const nfx = Math.cos(car.heading);
@@ -132,7 +163,7 @@ export function stepCar(car, input, track, dt) {
   car.idx = after.idx;
   car.sNorm = after.sNorm;
   car.lateral = after.lateral;
-  const limit = onBridge(after.sNorm) ? HALF_WIDTH + KERB_WIDTH + 4 : BARRIER_DIST;
+  const limit = onBridge(track, after.sNorm) ? HALF_WIDTH + KERB_WIDTH + 4 : BARRIER_DIST;
   if (Math.abs(after.lateral) > limit) {
     const p = track.pts[after.idx];
     const sign = Math.sign(after.lateral);

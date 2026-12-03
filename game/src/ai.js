@@ -1,18 +1,20 @@
 // Driver brains. Rivals and the autopilot share one controller: pure
 // pursuit of a point on the racing line ahead, a lateral correction
 // that keeps the car on that line, braking for the sharpest curvature
-// in the braking zone, traffic dodges, a stuck-recovery reverse, and
-// (for rivals) gentle rubber-banding so the field stays in one fight.
+// in the braking zone, slipstream runs that tuck in behind a rival
+// then pull out to pass, drifted hairpins that charge boost, traffic
+// dodges, a stuck-recovery reverse, and (for rivals) gentle
+// rubber-banding so the field stays in one fight.
 
 import { AI_TUNING, PHYSICS, HALF_WIDTH, DT } from './config.js';
 import { clamp, wrapAngle } from './random.js';
 import { pointAt, maxCurvatureAhead, racingLineOffset } from './track.js';
 import { forwardSpeed } from './car.js';
 
-export function cornerTargetSpeed(track, sNorm, speed, brakeRate) {
+export function cornerTargetSpeed(track, sNorm, speed, brakeRate, gripMul) {
   const zone = maxCurvatureAhead(track, sNorm, 70 + speed * 1.0);
   if (zone.curv < 0.0004) return PHYSICS.topSpeed;
-  const apex = Math.sqrt(AI_TUNING.latAccel / zone.curv);
+  const apex = Math.sqrt((AI_TUNING.latAccel * (gripMul || 1)) / zone.curv);
   // Carry speed while the corner is still far away, braking at a rate
   // the car can actually achieve so the apex speed arrives on time.
   // Aggressive drivers brake later (higher rate, shorter zone).
@@ -39,6 +41,36 @@ function trafficOffset(car, cars) {
   return { offset: clamp(offset, -27, 27), lift };
 }
 
+// Slipstream plan: while the draft is still building, hold station
+// behind the rival ahead; once charged, pull out and spend boost.
+function draftPlan(car, cars) {
+  const fx = Math.cos(car.heading);
+  const fy = Math.sin(car.heading);
+  let leader = null;
+  let bestAhead = Infinity;
+  for (const other of cars) {
+    if (other === car) continue;
+    const dx = other.x - car.x;
+    const dy = other.y - car.y;
+    const ahead = dx * fx + dy * fy;
+    const side = dx * -fy + dy * fx;
+    if (ahead > 16 && ahead < 85 && Math.abs(side) < 15 && ahead < bestAhead) {
+      leader = other;
+      bestAhead = ahead;
+      leader.draftSide = side;
+    }
+  }
+  if (!leader) return { offset: 0, boost: false, tuck: false };
+  const charged = car.draftCharge > 0.65;
+  if (!charged) {
+    // Tuck in: aim at the leader's wake, not past it.
+    return { offset: clamp(-leader.draftSide * 0.7, -14, 14), boost: false, tuck: true };
+  }
+  // Charged: pull out to the emptier side and go.
+  const side = leader.draftSide >= 0 ? -1 : 1;
+  return { offset: side * 26, boost: car.boost > 18, tuck: false };
+}
+
 // Build the input for one AI-driven car. gapToPlayer is the signed
 // progress gap in world units (positive when this car trails the
 // player); it feeds the rubber band for rivals only.
@@ -49,7 +81,7 @@ export function aiInput(car, track, cars, gapToPlayer, isAutopilot) {
   // out with opposite lock, then drive on.
   if (car.aiReverse > 0) {
     car.aiReverse -= DT;
-    return { throttle: 0, brake: 1, steer: car.aiReverseSteer || 0, drift: false, nitro: false };
+    return { throttle: 0, brake: 1, steer: car.aiReverseSteer || 0, drift: false, boost: false };
   }
   if (Math.abs(speed) < 22 && car.lapStarted) car.aiStuck = (car.aiStuck || 0) + DT;
   else car.aiStuck = 0;
@@ -59,7 +91,7 @@ export function aiInput(car, track, cars, gapToPlayer, isAutopilot) {
     const anchor0 = pointAt(track, car.sNorm + 40 / track.length);
     const want = Math.atan2(anchor0.y - car.y, anchor0.x - car.x);
     car.aiReverseSteer = wrapAngle(want - car.heading) > 0 ? -1 : 1;
-    return { throttle: 0, brake: 1, steer: car.aiReverseSteer, drift: false, nitro: false };
+    return { throttle: 0, brake: 1, steer: car.aiReverseSteer, drift: false, boost: false };
   }
 
   // Progress watchdog: orbiting an apex without gaining spline
@@ -86,32 +118,30 @@ export function aiInput(car, track, cars, gapToPlayer, isAutopilot) {
       brake: speed > 100 ? 0.7 : 0,
       steer: clamp(rdiff * 3, -1, 1),
       drift: false,
-      nitro: false,
+      boost: false,
     };
   }
 
   const lookahead = clamp(AI_TUNING.lookaheadBase + Math.abs(speed) * AI_TUNING.lookaheadSpeed, 92, 175);
   const lineAhead = racingLineOffset(track, car.sNorm + (lookahead * 0.55) / track.length, HALF_WIDTH);
   const traffic = trafficOffset(car, cars);
+  const draft = draftPlan(car, cars);
   const wobble = Math.sin(car.aiPhase) * 4;
-  const targetLat = clamp(lineAhead + car.aiOffset + traffic.offset + wobble, -HALF_WIDTH * 0.78, HALF_WIDTH * 0.78);
+  const dodge = draft.tuck ? traffic.offset * 0.25 : traffic.offset;
+  const targetLat = clamp(lineAhead + car.aiOffset + dodge + draft.offset + wobble, -HALF_WIDTH * 0.8, HALF_WIDTH * 0.8);
   const anchor = pointAt(track, car.sNorm + lookahead / track.length);
   const tx = anchor.x + anchor.nx * targetLat;
   const ty = anchor.y + anchor.ny * targetLat;
   const desired = Math.atan2(ty - car.y, tx - car.x);
   const diff = wrapAngle(desired - car.heading);
-  // Lateral correction: positive steer moves the car toward positive
-  // lateral, so pull toward the racing line the car should be on now.
   const lineNow = racingLineOffset(track, car.sNorm, HALF_WIDTH);
   const latFix = clamp((lineNow + car.aiOffset - car.lateral) * 0.011, -0.38, 0.38);
   const steer = clamp(diff * 2.5 + latFix, -1, 1);
 
   const aggression = isAutopilot ? 0.95 : (car.aggression || 0.5);
-  let target = cornerTargetSpeed(track, car.sNorm, speed, 175 + aggression * 55);
+  let target = cornerTargetSpeed(track, car.sNorm, speed, 175 + aggression * 55, car.carClass.gripMul);
   const skillCap = isAutopilot ? 1 : car.skill;
-  target = Math.min(target, PHYSICS.topSpeed * skillCap);
-  // Skill scales corner pace directly so the roster spread shows in
-  // lap times, not just on the straights.
+  target = Math.min(target, PHYSICS.topSpeed * car.carClass.topMul * skillCap);
   target *= isAutopilot ? 1.035 : 0.88 + car.skill * 0.13;
   if (!isAutopilot) {
     const band = clamp(1 + gapToPlayer * AI_TUNING.rubberBand, AI_TUNING.rubberMin, AI_TUNING.rubberMax);
@@ -126,13 +156,20 @@ export function aiInput(car, track, cars, gapToPlayer, isAutopilot) {
   if (speed < target - 4) throttle = 1;
   else if (speed > target + AI_TUNING.brakeMargin) brake = clamp((speed - target) / 55, 0.4, 1);
   else throttle = 0.45;
-  throttle *= 1 - traffic.lift * (1.15 - aggression * 0.5);
+  throttle *= 1 - traffic.lift * (draft.tuck ? 0.35 : 1) * (1.15 - aggression * 0.5);
   if (Math.abs(diff) > 1.0) throttle *= 0.3;
 
-  // Nitro on straights when the tank allows; drift only to rescue a
-  // moderate heading error (past that it just spins the car).
+  // Boost on straights and on charged slipstream passes. Drift the
+  // tight corners on purpose: it rotates the car, charges boost and
+  // lays the smoke the crowd came for.
   const straight = Math.abs(anchor.curv) < 0.0022 && Math.abs(diff) < 0.12;
-  const nitro = straight && speed > 150 && car.nitro > (isAutopilot ? 26 : 38);
-  const drift = Math.abs(diff) > 0.62 && Math.abs(diff) < 1.05 && speed > 90 && speed < 210;
-  return { throttle, brake, steer, drift, nitro };
+  const zone = maxCurvatureAhead(track, car.sNorm, 140);
+  const apexSpeed = zone.curv > 0.0004 ? Math.sqrt((AI_TUNING.latAccel * car.carClass.gripMul) / zone.curv) : 999;
+  const hairpinDrift = apexSpeed < 155 && zone.dist < 125 && speed > 70 && speed < 215 && Math.abs(diff) > 0.12;
+  const rescueDrift = Math.abs(diff) > 0.62 && Math.abs(diff) < 1.05 && speed > 90 && speed < 210;
+  const drift = hairpinDrift || rescueDrift;
+  // A drift needs real steering lock to bite; commit to the slide.
+  const finalSteer = drift ? Math.sign(diff || steer || 1) * Math.max(Math.abs(steer), 0.58) : steer;
+  const boost = (straight && speed > 150 && car.boost > (isAutopilot ? 26 : 38)) || draft.boost;
+  return { throttle, brake, steer: clamp(finalSteer, -1, 1), drift, boost };
 }
